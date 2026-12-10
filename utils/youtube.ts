@@ -1,6 +1,6 @@
 import { Track } from "../constants";
-import { AudioPlayer, createAudioResource, StreamType } from "@discordjs/voice";
-import youtubedl from "youtube-dl-exec";
+import { AudioPlayer, createAudioResource, demuxProbe } from "@discordjs/voice";
+import { create as createYoutubeDl } from "youtube-dl-exec";
 
 export async function fetchTracksByTitleOrUrl(song: string) {
   const trimmedSong = song?.trim();
@@ -58,6 +58,7 @@ export function playYoutube(
   track: Track,
   onDownloadError: (error: unknown) => void,
 ): void {
+  const youtubedl = createYoutubeDl(process.env.YTDL_PATH!);
   const audio = youtubedl.exec(
     track.url,
     {
@@ -66,12 +67,9 @@ export function playYoutube(
       quiet: true,
       noWarnings: true,
       output: "-",
-      // @ts-expect-error yt-dlp supports this option; youtube-dl-exec's Flags type omits it.
-      extractorArgs: "youtube:player_client=android,ios,mweb",
     },
     {
       stdio: ["ignore", "pipe", "pipe"],
-      reject: false,
     },
   );
 
@@ -87,9 +85,34 @@ export function playYoutube(
     throw new Error("Unable to create audio stream from URL");
   }
 
-  const resource = createAudioResource(audio.stdout, {
-    inputType: StreamType.Arbitrary,
-  }) as any;
+  const handleStreamError =
+    (source: string) => (err: NodeJS.ErrnoException) => {
+      if (err.code === "EPIPE") {
+        console.warn(
+          `[playYoutube] EPIPE on ${source} (downstream closed early)`,
+        );
+        return;
+      }
+      onDownloadError(err);
+    };
 
-  player.play(resource);
+  audio.stdout?.on("error", handleStreamError("yt-dlp.stdout"));
+  audio.stderr?.on("data", (chunk: Buffer) => {
+    const msg = chunk.toString().trim();
+    if (msg) console.warn(`[yt-dlp stderr] ${msg}`);
+  });
+  audio.stderr?.on("error", handleStreamError("yt-dlp.stderr"));
+
+  demuxProbe(audio.stdout)
+    .then(({ stream, type }) => {
+      stream.on("error", handleStreamError("demuxProbe.stream"));
+
+      const resource = createAudioResource(stream, {
+        inputType: type,
+      });
+
+      resource.playStream.on("error", handleStreamError("resource.playStream"));
+      player.play(resource);
+    })
+    .catch(onDownloadError);
 }
