@@ -1,43 +1,35 @@
-# Stage 1: Build
-FROM node:18.20.8-bullseye AS builder
+# --- Stage 1: Build TypeScript & prune node_modules ---
+FROM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
-# Only copy package files first to leverage cache
+ENV YOUTUBE_DL_SKIP_PYTHON_CHECK=1
+
 COPY package.json package-lock.json ./
+RUN npm ci
 
-# Use npm cache mount for speed
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --no-audit
-
-# Copy rest of source
 COPY . .
+RUN npm run build \
+ && npm prune --omit=dev \
+ && rm -rf node_modules/@types \
+ && find node_modules -type f \( -name "*.md" -o -name "*.ts" -o -name "*.map" -o -name "LICENSE*" -o -name "CHANGELOG*" \) -delete \
+ && find node_modules -type d \( -name "test" -o -name "tests" -o -name "__tests__" -o -name "docs" -o -name "doc" \) -exec rm -rf {} + 2>/dev/null || true
 
-# Run build (needs devDependencies)
-RUN npm run build
-
-# Stage 2: Production
-FROM node:18.20.8-bullseye-slim
+# --- Stage 2: Runtime using pre-baked ARMv7 base image ---
+FROM ghcr.io/bungarazvan/toolsy-base:bookworm-slim-armhf
 
 WORKDIR /app
 
-# Install system dependencies needed at runtime
-RUN apt-get update && apt-get install -y \
-    ffmpeg \
-    python3
+RUN apt-get update \
+ && pip3 install --no-cache-dir --break-system-packages --no-build-isolation -U "yt-dlp[default]" \
+ && apt-get purge -y --auto-remove python3-pip gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/* /root/.cache /tmp/*
 
-RUN apt-get install -y python3-pip \
- && pip3 install yt-dlp \
- && rm -rf /var/lib/apt/lists/*
-
-# Only copy package files first to leverage cache
-COPY package.json package-lock.json ./
-
-# Only production dependencies, with npm cache mount
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --omit=dev --prefer-offline --no-audit
-
-# Copy the bundled files from builder
+COPY --from=builder /app/package.json /app/package-lock.json ./
+COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 
+RUN mkdir -p /app/data
 ENV NODE_ENV=production
+
+LABEL org.opencontainers.image.source="https://github.com/bungarazvan/toolsy"
